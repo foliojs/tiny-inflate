@@ -150,6 +150,11 @@ function tinf_read_bits(d, num, base) {
   return val + base;
 }
 
+/* true if more bits were consumed than the source contains */
+function tinf_overrun(d) {
+  return d.sourceIndex * 8 - d.bitcount > d.source.length * 8;
+}
+
 /* given a data stream and a tree, decode a symbol */
 function tinf_decode_symbol(d, t) {
   while (d.bitcount < 24) {
@@ -247,6 +252,10 @@ function tinf_inflate_block_data(d, lt, dt) {
   while (1) {
     var sym = tinf_decode_symbol(d, lt);
 
+    /* stop at the end of the input instead of decoding zero bits forever */
+    if (tinf_overrun(d))
+      return TINF_DATA_ERROR;
+
     /* check for end of block */
     if (sym === 256) {
       return TINF_OK;
@@ -260,13 +269,25 @@ function tinf_inflate_block_data(d, lt, dt) {
 
       sym -= 257;
 
+      /* length symbols 286 and 287 are invalid */
+      if (!(sym < 29))
+        return TINF_DATA_ERROR;
+
       /* possibly get more bits from length code */
       length = tinf_read_bits(d, length_bits[sym], length_base[sym]);
 
       dist = tinf_decode_symbol(d, dt);
 
+      /* distance symbols 30 and 31 are invalid */
+      if (!(dist < 30))
+        return TINF_DATA_ERROR;
+
       /* possibly get more bits from distance code */
       offs = d.destLen - tinf_read_bits(d, dist_bits[dist], dist_base[dist]);
+
+      /* the distance must not point before the start of the output */
+      if (offs < 0)
+        return TINF_DATA_ERROR;
 
       /* copy match */
       for (i = offs; i < offs + length; ++i) {
@@ -281,8 +302,8 @@ function tinf_inflate_uncompressed_block(d) {
   var length, invlength;
   var i;
   
-  /* unread from bitbuffer */
-  while (d.bitcount > 8) {
+  /* unread from bitbuffer (whole bytes only; what remains is padding) */
+  while (d.bitcount >= 8) {
     d.sourceIndex--;
     d.bitcount -= 8;
   }
@@ -300,6 +321,10 @@ function tinf_inflate_uncompressed_block(d) {
     return TINF_DATA_ERROR;
 
   d.sourceIndex += 4;
+
+  /* check that the whole block is present */
+  if (d.sourceIndex + length > d.source.length)
+    return TINF_DATA_ERROR;
 
   /* copy block */
   for (i = length; i; --i)
@@ -336,13 +361,13 @@ function tinf_uncompress(source, dest) {
       case 2:
         /* decompress block with dynamic huffman trees */
         tinf_decode_trees(d, d.ltree, d.dtree);
-        res = tinf_inflate_block_data(d, d.ltree, d.dtree);
+        res = tinf_overrun(d) ? TINF_DATA_ERROR : tinf_inflate_block_data(d, d.ltree, d.dtree);
         break;
       default:
         res = TINF_DATA_ERROR;
     }
 
-    if (res !== TINF_OK)
+    if (res !== TINF_OK || tinf_overrun(d))
       throw new Error('Data error');
 
   } while (!bfinal);
